@@ -155,27 +155,38 @@ constexpr bool EndString(std::string_view& json) {
 
 }  // namespace frame_json
 
+enum class FrameError { None, JsonShape, RowCount, RowWidth, PaletteSymbol };
+
 // The caller may render the output only on success. Reject duplicate/extra fields,
 // shortened or extended rows, and any text before or after the JSON object.
-constexpr bool ParseFrame(std::string_view json, matrix::Rgb (&frame)[matrix::PixelCount]) {
+constexpr FrameError ParseFrame(std::string_view json, matrix::Rgb (&frame)[matrix::PixelCount]) {
   using namespace frame_json;
   if (!Take(json, '{') || !Take(json, '"')) {
-    return false;
+    return FrameError::JsonShape;
   }
   for (const char c : std::string_view("rows")) {
     if (ReadAscii(json) != c) {
-      return false;
+      return FrameError::JsonShape;
     }
   }
   if (!EndString(json) || !Take(json, ':') || !Take(json, '[')) {
-    return false;
+    return FrameError::JsonShape;
   }
   for (uint16_t y = 0; y < matrix::Height; ++y) {
-    if ((y != 0 && !Take(json, ',')) || !Take(json, '"')) {
-      return false;
+    if (y != 0 && !Take(json, ',')) {
+      return Take(json, ']') ? FrameError::RowCount : FrameError::JsonShape;
+    }
+    if (!Take(json, '"')) {
+      return y == 0 && Take(json, ']') ? FrameError::RowCount : FrameError::JsonShape;
     }
     for (uint16_t x = 0; x < matrix::Width; ++x) {
+      if (EndString(json)) {
+        return FrameError::RowWidth;
+      }
       const char symbol = ReadAscii(json);
+      if (!symbol) {
+        return FrameError::JsonShape;
+      }
       const PaletteEntry* color = nullptr;
       for (const auto& entry : Palette) {
         if (symbol == entry.symbol) {
@@ -184,19 +195,22 @@ constexpr bool ParseFrame(std::string_view json, matrix::Rgb (&frame)[matrix::Pi
         }
       }
       if (!color) {
-        return false;
+        return FrameError::PaletteSymbol;
       }
       frame[y * matrix::Width + x] = color->rgb;
     }
     if (!EndString(json)) {
-      return false;
+      return ReadAscii(json) ? FrameError::RowWidth : FrameError::JsonShape;
     }
   }
-  if (!Take(json, ']') || !Take(json, '}')) {
-    return false;
+  if (!Take(json, ']')) {
+    return Take(json, ',') && Take(json, '"') ? FrameError::RowCount : FrameError::JsonShape;
+  }
+  if (!Take(json, '}')) {
+    return FrameError::JsonShape;
   }
   SkipWhitespace(json);
-  return json.empty();
+  return json.empty() ? FrameError::None : FrameError::JsonShape;
 }
 
 }  // namespace model_api

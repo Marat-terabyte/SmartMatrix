@@ -176,7 +176,9 @@ Result ReadProviderFrame(HTTPClient& api, matrix::Rgb (&frame)[matrix::PixelCoun
   ProviderInput input(*stream);
   provider_body::Reader body(input, framing, size >= 0 ? size : 0, MaxResponse);
   JsonDocument filter;
-  filter["choices"][0]["message"]["content"] = true;
+  auto choiceFilter = filter["choices"][0].to<JsonObject>();
+  choiceFilter["message"]["content"] = true;
+  choiceFilter["finish_reason"] = true;
   if (filter.overflowed()) {
     return {503, F("ESP не хватает памяти для ответа.")};
   }
@@ -201,11 +203,27 @@ Result ReadProviderFrame(HTTPClient& api, matrix::Rgb (&frame)[matrix::PixelCoun
   }
   // An invalid model frame does not invalidate a fully consumed HTTP response.
   reusable = body.state() == State::Complete && framing != Framing::UntilClose && !input.HasBufferedBytes();
-  const auto content = json["choices"][0]["message"]["content"].as<JsonString>();
-  if (content.isNull() || !ParseFrame({content.c_str(), content.size()}, frame)) {
-    return {502, F("Модель не вернула корректный кадр 16×16.")};
+  const auto choice = json["choices"][0].as<JsonObjectConst>();
+  const auto content = choice["message"]["content"].as<JsonString>();
+  const auto frameError = content.size() ? ParseFrame({content.c_str(), content.size()}, frame)
+                                         : FrameError::JsonShape;
+  if (frameError == FrameError::None) {
+    return {200, nullptr};
   }
-  return {200, nullptr};
+  if (choice["finish_reason"] == "length") {
+    return {502, F("Модель не завершила кадр: достигнут лимит длины ответа.")};
+  }
+  if (!content.size()) {
+    return {502, F("В ответе провайдера нет текста кадра.")};
+  }
+  switch (frameError) {
+    case FrameError::RowCount: return {502, F("Кадр должен содержать ровно 16 строк.")};
+    case FrameError::RowWidth: return {502, F("Каждая строка кадра должна содержать ровно 16 символов.")};
+    case FrameError::PaletteSymbol: return {502, F("Кадр содержит символ вне палитры.")};
+    case FrameError::None:
+    case FrameError::JsonShape: break;
+  }
+  return {502, F("Ожидается JSON кадра с полем rows.")};
 }
 
 bool BeginRequest(HTTPClient& api, WiFiClient& connection) {

@@ -3,6 +3,7 @@
 using model_api::ParseFrame;
 using model_api::ParseProviderUrl;
 using model_api::ProviderUrl;
+using model_api::FrameError;
 
 namespace {
 
@@ -31,7 +32,7 @@ constexpr bool Addresses() {
 
 constexpr bool DetectsFrame() {
   matrix::Rgb frame[matrix::PixelCount]{};
-  return ParseFrame(" \n{\"rows\":[" FULL_ROWS "]}\t", frame) &&
+  return ParseFrame(" \n{\"rows\":[" FULL_ROWS "]}\t", frame) == FrameError::None &&
       frame[0].r == 255 && frame[0].g == 204 && frame[0].b == 153 &&
       frame[1].r == 255 && frame[1].g == 255 && frame[1].b == 255 &&
       frame[3].r == 255 && frame[3].g == 128 && frame[3].b == 0 &&
@@ -40,22 +41,25 @@ constexpr bool DetectsFrame() {
       frame[255].r == 160 && frame[255].g == 82 && frame[255].b == 45;
 }
 
-constexpr bool Rejects(std::string_view json) {
+constexpr FrameError FrameErrorFor(std::string_view json) {
   matrix::Rgb frame[matrix::PixelCount]{};
-  return !ParseFrame(json, frame);
+  return ParseFrame(json, frame);
 }
 
 static_assert(Addresses());
 static_assert(DetectsFrame());
-static_assert(Rejects("{\"rows\":[" FULL_ROWS "],\"rows\":[]}"));
-static_assert(Rejects("{\"rows\":[" FULL_ROWS "],\"extra\":1}"));
-static_assert(Rejects("{\"rows\":[" FULL_ROWS "]} trailing"));
-static_assert(Rejects("```json\n{\"rows\":[" FULL_ROWS "]}\n```"));
-static_assert(Rejects("{\"rows\":[\"................\"]}"));
-static_assert(Rejects("{\"rows\":[" BLACK FULL_ROWS "]}"));
-static_assert(Rejects("{\"rows\":[\"?...............\"," FULL_ROWS "]}"));
-static_assert(Rejects("{\"rows\":[\"...............\"," FULL_ROWS "]}"));
-static_assert(Rejects("{\"rows\":[\".................\"," FULL_ROWS "]}"));
+static_assert(FrameErrorFor("{\"rows\":[" FULL_ROWS "],\"rows\":[]}") == FrameError::JsonShape);
+static_assert(FrameErrorFor("{\"rows\":[" FULL_ROWS "],\"extra\":1}") == FrameError::JsonShape);
+static_assert(FrameErrorFor("{\"rows\":[" FULL_ROWS ",]}") == FrameError::JsonShape);
+static_assert(FrameErrorFor("{\"rows\":[" FULL_ROWS "]} trailing") == FrameError::JsonShape);
+static_assert(FrameErrorFor("```json\n{\"rows\":[" FULL_ROWS "]}\n```") == FrameError::JsonShape);
+static_assert(FrameErrorFor("{\"rows\":[\"...............") == FrameError::JsonShape);
+static_assert(FrameErrorFor("{\"rows\":[]}") == FrameError::RowCount);
+static_assert(FrameErrorFor("{\"rows\":[\"................\"]}") == FrameError::RowCount);
+static_assert(FrameErrorFor("{\"rows\":[" BLACK FULL_ROWS "]}") == FrameError::RowCount);
+static_assert(FrameErrorFor("{\"rows\":[\"?...............\"," FULL_ROWS "]}") == FrameError::PaletteSymbol);
+static_assert(FrameErrorFor("{\"rows\":[\"...............\"," FULL_ROWS "]}") == FrameError::RowWidth);
+static_assert(FrameErrorFor("{\"rows\":[\".................\"," FULL_ROWS "]}") == FrameError::RowWidth);
 
 #undef FULL_ROWS
 #undef BLACK
