@@ -41,20 +41,25 @@ internal sealed class RgbFrame
         if (properties.MoveNext())
             throw new FormatException("В JSON допустимо только одно поле rows.");
 
-        if (source.ValueKind != JsonValueKind.Array || source.GetArrayLength() != Height)
-            throw new FormatException($"В rows должно быть ровно {Height} строк.");
+        if (source.ValueKind != JsonValueKind.Array || source.GetArrayLength() == 0)
+            throw new FormatException("В rows должен быть непустой массив строк.");
 
+        // Any pixels outside the supplied rows stay black.
         var pixels = new RgbPixel[PixelCount];
         var y = 0;
         foreach (var item in source.EnumerateArray())
         {
-            if (item.ValueKind != JsonValueKind.String || item.GetString() is not { Length: Width } row)
-                throw new FormatException($"Строка {y + 1}: ожидается ровно {Width} символов палитры.");
+            if (item.ValueKind != JsonValueKind.String)
+                throw new FormatException($"Элемент {y + 1} в rows должен быть строкой.");
 
-            for (var x = 0; x < Width; x++)
+            var row = item.GetString()!;
+            for (var x = 0; x < row.Length; x++)
             {
-                if (!FramePalette.TryGetPixel(row[x], out pixels[y * Width + x]))
+                if (!FramePalette.TryGetPixel(row[x], out var pixel))
                     throw new FormatException($"Строка {y + 1}, столбец {x + 1}: символ не входит в палитру.");
+
+                if (y < Height && x < Width)
+                    pixels[y * Width + x] = pixel;
             }
 
             y++;

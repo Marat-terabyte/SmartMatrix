@@ -32,8 +32,10 @@ const char FrameInstruction[] PROGMEM =
   "Draw them as visible blocks with strong contrast. Simplify or crop to a close-up if needed; "
   "never substitute an unrelated symbol. Use a fully black frame only when requested. "
   "Return only a JSON object with exactly one property, \"rows\": exactly 16 strings of 16 "
-  "palette characters. Pixels run left to right, rows top to bottom. No spaces inside rows, "
-  "no extra text or Markdown.";
+  "palette characters. Pixels run left to right, rows top to bottom. Before answering, "
+  "count the rows and the characters in each row. Pad short rows on the right with '.' "
+  "and add all-dot rows at the bottom if needed. Trim extra characters from the right "
+  "and extra rows from the bottom. No spaces inside rows, no extra text or Markdown.";
 
 struct Settings {
   bool tls = false;
@@ -217,8 +219,7 @@ Result ReadProviderFrame(HTTPClient& api, matrix::Rgb (&frame)[matrix::PixelCoun
     return {502, F("В ответе провайдера нет текста кадра.")};
   }
   switch (frameError) {
-    case FrameError::RowCount: return {502, F("Кадр должен содержать ровно 16 строк.")};
-    case FrameError::RowWidth: return {502, F("Каждая строка кадра должна содержать ровно 16 символов.")};
+    case FrameError::EmptyRows: return {502, F("В rows должен быть непустой массив строк.")};
     case FrameError::PaletteSymbol: return {502, F("Кадр содержит символ вне палитры.")};
     case FrameError::None:
     case FrameError::JsonShape: break;

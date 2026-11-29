@@ -23,6 +23,9 @@ internal sealed class OpenAiApi(HttpClient http, Uri baseUrl, string apiKey)
         Return only a JSON object with exactly one property, "rows". Its value is an array
         of exactly {RgbFrame.Height} strings, each exactly {RgbFrame.Width} characters long.
         Each character is one pixel. Write pixels left to right, and rows top to bottom.
+        Before answering, count the rows and the characters in each row. Pad short rows
+        on the right with '.' and add all-dot rows at the bottom if needed. If the grid
+        is too large, trim extra characters from the right and extra rows from the bottom.
         Do not include spaces inside rows, your plan, prose, comments, or Markdown fences.
         """;
 

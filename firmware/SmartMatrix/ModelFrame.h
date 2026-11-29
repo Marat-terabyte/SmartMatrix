@@ -155,10 +155,10 @@ constexpr bool EndString(std::string_view& json) {
 
 }  // namespace frame_json
 
-enum class FrameError { None, JsonShape, RowCount, RowWidth, PaletteSymbol };
+enum class FrameError { None, JsonShape, EmptyRows, PaletteSymbol };
 
-// The caller may render the output only on success. Reject duplicate/extra fields,
-// shortened or extended rows, and any text before or after the JSON object.
+// The caller may render the output only on success. Validate the whole JSON object and
+// copy the portion of the drawing that fits, leaving missing pixels black.
 constexpr FrameError ParseFrame(std::string_view json, matrix::Rgb (&frame)[matrix::PixelCount]) {
   using namespace frame_json;
   if (!Take(json, '{') || !Take(json, '"')) {
@@ -172,17 +172,17 @@ constexpr FrameError ParseFrame(std::string_view json, matrix::Rgb (&frame)[matr
   if (!EndString(json) || !Take(json, ':') || !Take(json, '[')) {
     return FrameError::JsonShape;
   }
-  for (uint16_t y = 0; y < matrix::Height; ++y) {
-    if (y != 0 && !Take(json, ',')) {
-      return Take(json, ']') ? FrameError::RowCount : FrameError::JsonShape;
-    }
+  if (Take(json, ']')) {
+    return FrameError::EmptyRows;
+  }
+  for (auto& pixel : frame) {
+    pixel = {};
+  }
+  for (std::size_t y = 0; ; ++y) {
     if (!Take(json, '"')) {
-      return y == 0 && Take(json, ']') ? FrameError::RowCount : FrameError::JsonShape;
+      return FrameError::JsonShape;
     }
-    for (uint16_t x = 0; x < matrix::Width; ++x) {
-      if (EndString(json)) {
-        return FrameError::RowWidth;
-      }
+    for (std::size_t x = 0; !EndString(json); ++x) {
       const char symbol = ReadAscii(json);
       if (!symbol) {
         return FrameError::JsonShape;
@@ -197,14 +197,16 @@ constexpr FrameError ParseFrame(std::string_view json, matrix::Rgb (&frame)[matr
       if (!color) {
         return FrameError::PaletteSymbol;
       }
-      frame[y * matrix::Width + x] = color->rgb;
+      if (y < matrix::Height && x < matrix::Width) {
+        frame[y * matrix::Width + x] = color->rgb;
+      }
     }
-    if (!EndString(json)) {
-      return ReadAscii(json) ? FrameError::RowWidth : FrameError::JsonShape;
+    if (Take(json, ']')) {
+      break;
     }
-  }
-  if (!Take(json, ']')) {
-    return Take(json, ',') && Take(json, '"') ? FrameError::RowCount : FrameError::JsonShape;
+    if (!Take(json, ',')) {
+      return FrameError::JsonShape;
+    }
   }
   if (!Take(json, '}')) {
     return FrameError::JsonShape;

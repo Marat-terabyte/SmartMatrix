@@ -13,19 +13,36 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal(new RgbPixel(0, 0, 0), frame.Pixels[16]);
         Equal(new RgbPixel(160, 82, 45), frame.Pixels[255]);
     })),
-    ("frame rejects an incorrect row count or length", Sync(() =>
+    ("frame pads short and missing rows with black without shifting pixels", Sync(() =>
     {
-        Throws<FormatException>(() => RgbFrame.ParseModelJson(FrameJson(count: 15)));
-        Throws<FormatException>(() => RgbFrame.ParseModelJson(FrameJson(count: 17)));
-        Throws<FormatException>(() => RgbFrame.ParseModelJson(FrameJson().Replace(new string('.', 16),
-            new string('.', 15))));
-        Throws<FormatException>(() => RgbFrame.ParseModelJson(FrameJson().Replace(new string('.', 16),
-            new string('.', 17))));
+        var frame = RgbFrame.ParseModelJson("""{"rows":["R","",".B"]}""");
+        Equal(256, frame.Pixels.Length);
+        Equal(new RgbPixel(255, 0, 0), frame.Pixels[0]);
+        Equal(new RgbPixel(0, 0, 255), frame.Pixels[33]);
+        foreach (var index in Enumerable.Range(0, 256).Except([0, 33]))
+            Equal(new RgbPixel(0, 0, 0), frame.Pixels[index]);
+    })),
+    ("frame crops extra pixels and rows from the right and bottom", Sync(() =>
+    {
+        var rows = Enumerable.Repeat(string.Empty, 17).ToArray();
+        rows[0] = "R" + new string('.', 14) + "GW";
+        rows[15] = new string('.', 15) + "N";
+        rows[16] = new string('Y', 16);
+        var frame = RgbFrame.ParseModelJson(JsonSerializer.Serialize(new { rows }));
+        Equal(256, frame.Pixels.Length);
+        Equal(new RgbPixel(255, 0, 0), frame.Pixels[0]);
+        Equal(new RgbPixel(0, 255, 0), frame.Pixels[15]);
+        Equal(new RgbPixel(160, 82, 45), frame.Pixels[255]);
+        foreach (var index in Enumerable.Range(0, 256).Except([0, 15, 255]))
+            Equal(new RgbPixel(0, 0, 0), frame.Pixels[index]);
     })),
     ("frame rejects unknown palette symbols and rows that are not strings", Sync(() =>
     {
         foreach (var symbol in new[] { '?', 'r', ' ', '#', 'Я' })
             Throws<FormatException>(() => RgbFrame.ParseModelJson(FrameJson(first: symbol)));
+
+        Throws<FormatException>(() => RgbFrame.ParseModelJson("""{"rows":["................?"]}"""));
+        Throws<FormatException>(() => RgbFrame.ParseModelJson(FrameJson(count: 17, last: '?')));
 
         foreach (var row in new[] { "null", "42", "[]", "true" })
         {
@@ -40,6 +57,8 @@ var tests = new (string Name, Func<Task> Run)[]
         Throws<FormatException>(() => RgbFrame.ParseModelJson(FrameJson()[..^1] + ",\"extra\":0}"));
         Throws<FormatException>(() => RgbFrame.ParseModelJson(FrameJson()[..^1] + ",\"rows\":[]}"));
         Throws<FormatException>(() => RgbFrame.ParseModelJson("""{"pixels":[]}"""));
+        Throws<FormatException>(() => RgbFrame.ParseModelJson("""{"rows":[]}"""));
+        Throws<FormatException>(() => RgbFrame.ParseModelJson("""{"rows":null}"""));
     })),
     ("frame rejects malformed JSON and Markdown fences", Sync(() =>
     {
@@ -84,6 +103,9 @@ var tests = new (string Name, Func<Task> Run)[]
             var instruction = messages[0].GetProperty("content").GetString()!;
             Equal(true, instruction.Contains("\"rows\""));
             Equal(true, instruction.Contains("16 strings, each exactly 16 characters long"));
+            Equal(true, instruction.Contains("count the rows and the characters in each row"));
+            Equal(true, instruction.Contains("on the right with '.' and add all-dot rows at the bottom"));
+            Equal(true, instruction.Contains("trim extra characters from the right and extra rows from the bottom"));
             Equal(true, instruction.Contains(FramePalette.Legend));
             Equal("user", messages[1].GetProperty("role").GetString());
             Equal("Нарисуй кота", messages[1].GetProperty("content").GetString());
@@ -175,12 +197,19 @@ var tests = new (string Name, Func<Task> Run)[]
             var messages = payload.RootElement.GetProperty("messages");
             Equal(2, messages.GetArrayLength());
             prompts.Add(messages[1].GetProperty("content").GetString()!);
-            return ModelResponse(FrameJson(first: prompts.Count == 1 ? 'R' : 'O'));
+            return ModelResponse(prompts.Count == 1 ? """{"rows":["R"]}""" : FrameJson(first: 'O'));
         }));
         using var matrixHttp = new HttpClient(new FakeHandler(async (request, token) =>
         {
             Equal($"http://{address}/frame", request.RequestUri!.AbsoluteUri);
-            sentGreenValues.Add((await request.Content!.ReadAsByteArrayAsync(token))[1]);
+            var body = await request.Content!.ReadAsByteArrayAsync(token);
+            Equal(768, body.Length);
+            if (sentGreenValues.Count == 0)
+            {
+                Equal((byte)255, body[0]);
+                Equal(true, body.Skip(1).All(value => value == 0));
+            }
+            sentGreenValues.Add(body[1]);
             return new HttpResponseMessage(HttpStatusCode.NoContent);
         }));
         using var input = new StringReader("  Кот \nДом\n\nНе отправлять\n");
@@ -200,7 +229,7 @@ var tests = new (string Name, Func<Task> Run)[]
         using var apiHttp = new HttpClient(new FakeHandler((_, _) =>
         {
             generated++;
-            var frame = generated == 1 ? FrameJson(count: 15) : FrameJson(first: generated == 2 ? 'O' : 'Y');
+            var frame = generated == 1 ? """{"rows":[]}""" : FrameJson(first: generated == 2 ? 'O' : 'Y');
             return Task.FromResult(ModelResponse(frame));
         }));
         using var matrixHttp = new HttpClient(new FakeHandler(async (request, token) =>
@@ -218,7 +247,7 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal(1, await session.RunAsync(CreateApi(apiHttp), "example-model", input, CancellationToken.None));
         Equal(3, generated);
         Equal("128,255", string.Join(",", sentGreenValues));
-        Equal(true, errors.ToString().Contains("16 строк"));
+        Equal(true, errors.ToString().Contains("непустой массив строк"));
         Equal(true, errors.ToString().Contains("HTTP 400"));
     }),
     ("drawing session shows the palette preview and RGB statistics before sending", async () =>
