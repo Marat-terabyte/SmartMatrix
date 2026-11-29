@@ -33,6 +33,8 @@ void DrawStartupTest() {
 
 void setup() {
   Serial.begin(115200);
+  Serial.print(F("Reset reason: "));
+  Serial.println(ESP.getResetReason());
   FastLED.addLeds<WS2812B, DataPin, GRB>(leds, matrix::PixelCount);
   FastLED.setBrightness(Brightness);
   FastLED.clear(true);

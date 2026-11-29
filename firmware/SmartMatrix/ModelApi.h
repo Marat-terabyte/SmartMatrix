@@ -14,6 +14,7 @@ struct Result {
 };
 
 bool IsConfigured();
+void PollConnection();
 Result Configure(const char* body, unsigned int length);
 Result ParsePrompt(const char* body, unsigned int length, String& prompt);
 Result Draw(String prompt, matrix::Rgb (&frame)[matrix::PixelCount]);

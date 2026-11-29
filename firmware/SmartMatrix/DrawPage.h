@@ -54,21 +54,40 @@ function busy(value) {
   el('save').disabled = value;
   el('send').disabled = value || !configured;
 }
-async function call(path, payload) {
-  const options = payload === undefined ? {} : {
+async function checkAfterDrawDisconnect() {
+  try {
+    const state = await call('/api/config', undefined, AbortSignal.timeout(2000));
+    if (state.configured === false) {
+      configured = false;
+      settings.open = true;
+      return 'Ответ на запрос рисования потерян. Снова сохраните настройки API.';
+    }
+    return 'Ответ на запрос рисования потерян. При необходимости отправьте промпт снова.';
+  } catch {
+    return 'Связь с платой прервалась. Дождитесь восстановления Wi-Fi и повторите попытку.';
+  }
+}
+async function call(path, payload, signal) {
+  const options = payload === undefined ? {signal} : {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(payload)
   };
-  const response = await fetch(path, options);
+  let response, body;
+  try {
+    response = await fetch(path, options);
+    body = response.status === 204 ? null : response.ok ? await response.json() : await response.text();
+  } catch {
+    throw new Error(path === '/api/draw' ? await checkAfterDrawDisconnect() : 'Не удалось получить ответ платы.');
+  }
   if (!response.ok) {
     if (path === '/api/draw' && response.status === 409) {
       configured = false;
       settings.open = true;
     }
-    throw new Error((await response.text()) || `Ошибка платы: HTTP ${response.status}.`);
+    throw new Error(body || `Ошибка платы: HTTP ${response.status}.`);
   }
-  return response.status === 204 ? null : response.json();
+  return body;
 }
 function showFrame(rgb) {
   if (typeof rgb !== 'string' || !/^[0-9a-f]{1536}$/.test(rgb)) {

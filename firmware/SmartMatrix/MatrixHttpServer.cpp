@@ -21,7 +21,15 @@ constexpr uint32_t RequestLimitMs = 5000;
 static_assert(sizeof(matrix::Rgb) == 3, "Wire RGB triples must have no padding.");
 
 WiFiServer server(Port);
-matrix::Rgb requestFrame[matrix::PixelCount];  // Both drawing routes are serialized by loop().
+
+// loop() handles one client at a time. Once routing and header validation
+// finish, the frame can occupy the same storage as the incoming headers.
+struct HeaderBuffer { char bytes[frame_http::MaxHeaderBytes]; };
+struct FrameBuffer { matrix::Rgb pixels[matrix::PixelCount]; };
+union {
+  HeaderBuffer headers;
+  FrameBuffer frame;
+} workspace;
 
 void SendStatus(WiFiClient& client, Status status) {
   switch (status) {
@@ -62,49 +70,44 @@ void SendWifiHeaders(WiFiClient& client) {
 }
 
 void SendWifiPage(WiFiClient& client, bool fromSetup, const __FlashStringHelper* error = nullptr) {
-  String page;
-  page.reserve(1024);
-  page += F("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+  client.print(error ? F("HTTP/1.1 400 Bad Request\r\n") : F("HTTP/1.1 200 OK\r\n"));
+  SendWifiHeaders(client);
+  client.print(F("Content-Type: text/html; charset=utf-8\r\n\r\n"));
+
+  client.print(F("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<title>SmartMatrix Wi-Fi</title>");
+            "<title>SmartMatrix Wi-Fi</title>"));
   const auto phase = wifi_setup::CurrentPhase();
   if (fromSetup && (phase == wifi_setup::Phase::Queued || phase == wifi_setup::Phase::Connecting)) {
-    page += F("<meta http-equiv=\"refresh\" content=\"2;url=/wifi\">");
+    client.print(F("<meta http-equiv=\"refresh\" content=\"2;url=/wifi\">"));
   }
-  page += F("<h1>SmartMatrix Wi-Fi</h1><p>");
-  page += error ? error : wifi_setup::StatusMessage();
-  page += F("</p>");
+  client.print(F("<h1>SmartMatrix Wi-Fi</h1><p>"));
+  client.print(error ? error : wifi_setup::StatusMessage());
+  client.print(F("</p>"));
   const IPAddress stationIp = wifi_setup::StationIp();
   if (stationIp != IPAddress(0, 0, 0, 0)) {
-    page += F("<p>IPv4: <strong>");
-    page += stationIp.toString();
-    page += F("</strong></p>");
+    client.print(F("<p>IPv4: <strong>"));
+    client.print(stationIp);
+    client.print(F("</strong></p>"));
     if (fromSetup) {
-      page += F("<p>The setup access point will turn off shortly. "
-                "Reconnect to your network and open <code>http://");
-      page += stationIp.toString();
-      page += F("/wifi</code>.</p>");
+      client.print(F("<p>The setup access point will turn off shortly. "
+                "Reconnect to your network and open <code>http://"));
+      client.print(stationIp);
+      client.print(F("/wifi</code>.</p>"));
     }
   }
   if (fromSetup && wifi_setup::CanConfigure()) {
-    page += F("<form method=\"post\" action=\"/wifi\" accept-charset=\"UTF-8\">"
-              "<input type=\"hidden\" name=\"token\" value=\"");
-    page += wifi_setup::FormToken().data();
-    page += F("\"><p><label>Network name (SSID) "
+    client.print(F("<form method=\"post\" action=\"/wifi\" accept-charset=\"UTF-8\">"
+              "<input type=\"hidden\" name=\"token\" value=\""));
+    client.print(wifi_setup::FormToken().data());
+    client.print(F("\"><p><label>Network name (SSID) "
               "<input name=\"ssid\" maxlength=\"32\" required></label></p>"
               "<p><label>Wi-Fi password <input type=\"password\" name=\"password\" "
               "maxlength=\"64\" autocomplete=\"new-password\"></label> "
               "(leave blank only for an open network)</p>"
-              "<button type=\"submit\">Connect</button></form>");
+              "<button type=\"submit\">Connect</button></form>"));
   }
-  page += F("</html>");
-
-  client.print(error ? F("HTTP/1.1 400 Bad Request\r\n") : F("HTTP/1.1 200 OK\r\n"));
-  SendWifiHeaders(client);
-  client.print(F("Content-Type: text/html; charset=utf-8\r\nContent-Length: "));
-  client.print(page.length());
-  client.print(F("\r\n\r\n"));
-  client.print(page);
+  client.print(F("</html>"));
 }
 
 void RedirectToWifi(WiFiClient& client) {
@@ -128,7 +131,7 @@ bool WaitForData(WiFiClient& client, uint32_t started) {
 }
 
 std::string_view ReadHeaders(WiFiClient& client, uint32_t started) {
-  static char headers[frame_http::MaxHeaderBytes];  // One request at a time in loop().
+  auto& headers = (new (&workspace.headers) HeaderBuffer)->bytes;
   matrix_http::HeaderEnd boundary;
   size_t length = 0;
   while (length < sizeof(headers)) {
@@ -297,13 +300,19 @@ void HandleDrawing(WiFiClient& client, uint32_t started, std::string_view header
     SendDrawError(client, parsed);
     return;
   }
+  auto& requestFrame = (new (&workspace.frame) FrameBuffer)->pixels;
   const auto result = model_api::Draw(std::move(prompt), requestFrame);
   if (result.status != 200) {
+    Serial.printf_P(PSTR("Draw: failed HTTP %d: "), result.status);
+    Serial.println(result.message);
     SendDrawError(client, result);
     return;
   }
+  Serial.println(F("Draw: rendering frame"));
   render(requestFrame);
+  Serial.println(F("Draw: sending preview"));
   SendDrawFrame(client, requestFrame);
+  Serial.println(F("Draw: preview sent"));
 }
 
 void HandleWifi(WiFiClient& client, uint32_t started, std::string_view headers,
@@ -386,6 +395,7 @@ void HandleClient(WiFiClient& client, FrameRenderer render) {
     return;
   }
 
+  auto& requestFrame = (new (&workspace.frame) FrameBuffer)->pixels;
   if (ReadBody(client, started, reinterpret_cast<uint8_t*>(requestFrame), frame_http::FrameBytes)) {
     render(requestFrame);
     SendStatus(client, Status::Ready);
@@ -395,16 +405,29 @@ void HandleClient(WiFiClient& client, FrameRenderer render) {
 }  // namespace
 
 void PollMatrixHttpServer(FrameRenderer render) {
+  model_api::PollConnection();
   if (server.status() != LISTEN) {
     server.begin();
     if (server.status() != LISTEN) {
       return;
     }
   }
-  auto client = server.accept();
-  if (client) {
+  {
+    auto client = server.accept();
+    if (!client) {
+      return;
+    }
     client.setTimeout(500);
     HandleClient(client, render);
     client.stop(250);
   }
+#if defined(SMARTMATRIX_HEAP_DIAGNOSTICS) && SMARTMATRIX_HEAP_DIAGNOSTICS
+  uint32_t freeBytes;
+  uint32_t largestBlock;
+  uint8_t fragmentation;
+  ESP.getHeapStats(&freeBytes, &largestBlock, &fragmentation);
+  Serial.printf_P(PSTR("heap free=%u largest=%u fragmentation=%u%%\n"),
+                  static_cast<unsigned>(freeBytes), static_cast<unsigned>(largestBlock),
+                  static_cast<unsigned>(fragmentation));
+#endif
 }

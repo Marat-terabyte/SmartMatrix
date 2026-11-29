@@ -26,11 +26,14 @@ function page(replies) {
   const requests = [];
   vm.runInNewContext(script, {
     document: { getElementById: id => elements[id] },
+    AbortSignal,
     TextEncoder,
     fetch: async (url, options) => {
       requests.push([url, options.method || 'GET', options.body && JSON.parse(options.body)]);
       assert.ok(replies.length, `unexpected fetch: ${url}`);
-      return replies.shift();
+      const reply = replies.shift();
+      if (reply instanceof Error) throw reply;
+      return reply;
     }
   });
   const submit = id => elements[id].submit({ preventDefault() {} });
@@ -116,4 +119,38 @@ test('provider errors preserve preview; reboot reopens settings without a key', 
   assert.equal(e.settings.open, true);
   assert.equal(e.send.disabled, true);
   assert.equal(e.apiKey.value, '');
+});
+
+test('an interrupted draw checks configuration without resending the prompt', async () => {
+  const { elements: e, requests, pixels, submit } = page([
+    configState(true), redPixel(), new TypeError('connection reset'), configState(false)
+  ]);
+  await flush();
+  e.prompt.value = 'проверка';
+  await submit('draw');
+  await submit('draw');
+  assert.match(e.status.textContent, /Снова сохраните настройки API/);
+  assert.equal(e.settings.open, true);
+  assert.equal(e.send.disabled, true);
+  assert.equal(e.preview.hidden, false);
+  assert.equal(pixels.length, 256);
+  assert.deepEqual(requests.slice(2), [
+    ['/api/draw', 'POST', { prompt: 'проверка' }],
+    ['/api/config', 'GET', undefined]
+  ]);
+});
+
+test('an incomplete preview with the board offline leaves the next attempt manual', async () => {
+  const { elements: e, requests, submit } = page([
+    configState(true), new Response('{"rgb":'), new TypeError('board offline')
+  ]);
+  await flush();
+  e.prompt.value = 'проверка';
+  await submit('draw');
+  assert.match(e.status.textContent, /Связь с платой прервалась/);
+  assert.equal(e.send.disabled, false);
+  assert.equal(e.preview.hidden, true);
+  assert.deepEqual(requests.map(([url, method]) => [url, method]), [
+    ['/api/config', 'GET'], ['/api/draw', 'POST'], ['/api/config', 'GET']
+  ]);
 });

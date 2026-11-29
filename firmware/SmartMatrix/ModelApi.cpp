@@ -3,6 +3,7 @@
 #include "ModelFrame.h"
 #include "ProviderBody.h"
 #include "ProviderRoots.h"
+#include "ProviderTrust.h"
 
 #include <ArduinoJson.h>
 #include <ESP8266HTTPClient.h>
@@ -17,6 +18,10 @@ using namespace draw_http;
 
 constexpr unsigned MaxResponse = 8192;
 constexpr unsigned IoTimeoutMs = 30000;
+constexpr unsigned TlsIdleLimitMs = 15000;
+constexpr uint16_t DefaultTlsReceiveBytes = 16384;
+constexpr uint16_t ReducedTlsReceiveBytes = 4096;
+constexpr uint16_t TlsSendBytes = 512;
 constexpr time_t EarliestValidTime = 1704067200;  // 2024-01-01 UTC; reject the unset clock.
 const char FrameInstruction[] PROGMEM =
   "Draw the user's request as a single 16x16 pixel-art image. "
@@ -34,11 +39,12 @@ struct Settings {
   bool tls = false;
   bool insecureTls = false;
   uint16_t port = 0;
+  uint16_t tlsReceiveBytes = 0;
   String host;
   String endpoint;
   String model;
   String key;
-  String ca;
+  std::unique_ptr<ProviderTrust> trust;
 };
 
 Settings settings;  // Volatile; never write provider data to flash or serial.
@@ -62,9 +68,56 @@ bool Append(String& out, std::string_view part) {
   return part.empty() || out.concat(part.data(), part.size());
 }
 
+class ProviderTlsClient final : public BearSSL::WiFiClientSecure {
+ public:
+  std::unique_ptr<WiFiClient> clone() const override {
+    return std::unique_ptr<WiFiClient>(new ProviderTlsClient(*this));
+  }
+
+  int connect(const char* host, uint16_t port) override {
+    if (settings.tlsReceiveBytes == 0) {
+      Serial.println(F("Draw: probing TLS fragment size"));
+      settings.tlsReceiveBytes = probeMaxFragmentLength(host, port, ReducedTlsReceiveBytes)
+          ? ReducedTlsReceiveBytes : DefaultTlsReceiveBytes;
+    }
+    int connected = ConnectWithBuffer(host, port);
+    if (settings.tlsReceiveBytes == ReducedTlsReceiveBytes && (!connected || !getMFLNStatus())) {
+      // The probe omits SNI. Check the actual handshake before sending the POST.
+      Serial.println(F("Draw: retrying TLS with standard buffer"));
+      stop(250);
+      settings.tlsReceiveBytes = DefaultTlsReceiveBytes;
+      connected = ConnectWithBuffer(host, port);
+    }
+    Serial.println(connected ? F("Draw: TLS connected") : F("Draw: TLS connection failed"));
+    return connected;
+  }
+
+ private:
+  int ConnectWithBuffer(const char* host, uint16_t port) {
+    setBufferSizes(settings.tlsReceiveBytes, TlsSendBytes);
+    Serial.printf_P(PSTR("Draw: connecting TCP/TLS rx=%u free=%u\n"),
+                    static_cast<unsigned>(settings.tlsReceiveBytes),
+                    static_cast<unsigned>(ESP.getFreeHeap()));
+    Serial.flush();
+    // Give the SDK a turn immediately before the cryptographic handshake.
+    yield();
+    return BearSSL::WiFiClientSecure::connect(host, port);
+  }
+};
+
+struct ProviderConnection {
+  ProviderTlsClient tls;
+  HTTPClient api;
+  uint32_t lastUsed = 0;
+};
+
+std::unique_ptr<ProviderConnection> providerConnection;
+
 class ProviderInput {
  public:
   explicit ProviderInput(WiFiClient& stream) : stream_(stream), started_(millis()) {}
+
+  bool HasBufferedBytes() const { return offset_ < length_; }
 
   int read() {
     if (offset_ < length_) {
@@ -97,7 +150,7 @@ class ProviderInput {
   uint8_t bytes_[128];
 };
 
-Result ReadProviderFrame(HTTPClient& api, matrix::Rgb (&frame)[matrix::PixelCount]) {
+Result ReadProviderFrame(HTTPClient& api, matrix::Rgb (&frame)[matrix::PixelCount], bool& reusable) {
   using provider_body::Framing;
   using provider_body::State;
 
@@ -146,6 +199,8 @@ Result ReadProviderFrame(HTTPClient& api, matrix::Rgb (&frame)[matrix::PixelCoun
   if (error) {
     return {502, F("Провайдер не вернул ожидаемый JSON.")};
   }
+  // An invalid model frame does not invalidate a fully consumed HTTP response.
+  reusable = body.state() == State::Complete && framing != Framing::UntilClose && !input.HasBufferedBytes();
   const auto content = json["choices"][0]["message"]["content"].as<JsonString>();
   if (content.isNull() || !ParseFrame({content.c_str(), content.size()}, frame)) {
     return {502, F("Модель не вернула корректный кадр 16×16.")};
@@ -153,17 +208,24 @@ Result ReadProviderFrame(HTTPClient& api, matrix::Rgb (&frame)[matrix::PixelCoun
   return {200, nullptr};
 }
 
-Result Fetch(WiFiClient& connection, String& payload, matrix::Rgb (&frame)[matrix::PixelCount],
-             BearSSL::WiFiClientSecure* secure = nullptr) {
-  HTTPClient api;
+bool BeginRequest(HTTPClient& api, WiFiClient& connection) {
   if (!api.begin(connection, settings.host, settings.port, settings.endpoint, settings.tls)) {
-    return {502, F("Не удалось открыть адрес провайдера.")};
+    return false;
   }
-  api.setReuse(false);
+  api.setReuse(settings.tls);
   api.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
   api.setTimeout(IoTimeoutMs);
+  const char* headers[] = {"Content-Encoding", "Transfer-Encoding"};
+  api.collectHeaders(headers, sizeof(headers) / sizeof(headers[0]));
+  return true;
+}
+
+Result Fetch(HTTPClient& api, String& payload, matrix::Rgb (&frame)[matrix::PixelCount],
+             bool& reusable,
+             BearSSL::WiFiClientSecure* secure = nullptr) {
   api.addHeader(F("Content-Type"), F("application/json"));
   api.addHeader(F("Accept"), F("application/json"));
+  api.addHeader(F("Accept-Encoding"), F("identity"));
   if (settings.key.length()) {
     String authorization(F("Bearer "));
     if (authorization.length() != 7 || !authorization.concat(settings.key)) {
@@ -171,9 +233,9 @@ Result Fetch(WiFiClient& connection, String& payload, matrix::Rgb (&frame)[matri
     }
     api.addHeader(F("Authorization"), authorization);
   }
-  const char* headers[] = {"Content-Encoding", "Transfer-Encoding"};
-  api.collectHeaders(headers, sizeof(headers) / sizeof(headers[0]));
+  Serial.println(settings.tls ? F("Draw: starting HTTPS POST") : F("Draw: starting HTTP POST"));
   const int status = api.POST(reinterpret_cast<uint8_t*>(payload.begin()), payload.length());
+  Serial.printf_P(PSTR("Draw: POST returned %d\n"), status);
   payload = String();  // The JSON request is no longer needed while reading the response.
   if (status < 0) {
     if (secure && secure->getLastSSLError() != 0) {
@@ -190,14 +252,16 @@ Result Fetch(WiFiClient& connection, String& payload, matrix::Rgb (&frame)[matri
   if (status != 200) {
     return {502, F("Провайдер отклонил запрос."), status};
   }
-  return ReadProviderFrame(api, frame);
+  Serial.println(F("Draw: reading response body"));
+  return ReadProviderFrame(api, frame, reusable);
 }
 
 Result RequestFrame(String& prompt, matrix::Rgb (&frame)[matrix::PixelCount]) {
   String payload;
   {
     JsonDocument request;
-    request["model"] = settings.model;
+    // Both source strings outlive serialization of this local document.
+    request["model"] = JsonString(settings.model.c_str(), settings.model.length(), true);
     request["stream"] = false;
     auto messages = request["messages"].to<JsonArray>();
     auto system = messages.add<JsonObject>();
@@ -205,36 +269,50 @@ Result RequestFrame(String& prompt, matrix::Rgb (&frame)[matrix::PixelCount]) {
     system["content"] = FPSTR(FrameInstruction);
     auto user = messages.add<JsonObject>();
     user["role"] = "user";
-    user["content"] = prompt;
+    user["content"] = JsonString(prompt.c_str(), prompt.length(), true);
     if (request.overflowed() || !payload.reserve(measureJson(request)) || serializeJson(request, payload) == 0) {
       return {503, F("ESP не хватает памяти для запроса.")};
     }
   }
   prompt = String();  // The prompt is now present in the serialized request.
 
+  bool reusable = false;
   if (!settings.tls) {
     WiFiClient plain;
-    return Fetch(plain, payload, frame);
+    HTTPClient api;
+    if (!BeginRequest(api, plain)) {
+      return {502, F("Не удалось открыть адрес провайдера.")};
+    }
+    return Fetch(api, payload, frame, reusable);
   }
 
-  BearSSL::X509List roots;
-  if (!settings.insecureTls) {
-    if (time(nullptr) < EarliestValidTime) {
-      return {503, F("ESP ещё не синхронизировал часы для HTTPS. Проверьте доступ к NTP и повторите.")};
-    }
-    // ESP8266's TLS parser reads through pgm_read_byte, which also accepts RAM.
-    if (!roots.append(settings.ca.length() ? settings.ca.c_str() : DefaultRoots) || roots.getCount() == 0) {
-      return {503, F("Не удалось загрузить доверенные сертификаты.")};
-    }
+  if (!settings.insecureTls && time(nullptr) < EarliestValidTime) {
+    return {503, F("ESP ещё не синхронизировал часы для HTTPS. Проверьте доступ к NTP и повторите.")};
   }
-  BearSSL::WiFiClientSecure secure;
-  secure.setSSLVersion(BR_TLS12, BR_TLS12);
-  if (settings.insecureTls) {
-    secure.setInsecure();
+  if (!providerConnection) {
+    std::unique_ptr<ProviderConnection> next(new (std::nothrow) ProviderConnection);
+    if (!next) {
+      return {503, F("ESP не хватает памяти для HTTPS-соединения.")};
+    }
+    next->tls.setSSLVersion(BR_TLS12, BR_TLS12);
+    if (settings.insecureTls) {
+      next->tls.setInsecure();
+    } else {
+      next->tls.setCertStore(settings.trust.get());
+    }
+    if (!BeginRequest(next->api, next->tls)) {
+      return {502, F("Не удалось открыть адрес провайдера.")};
+    }
+    providerConnection = std::move(next);
+  }
+  auto& connection = *providerConnection;
+  const auto result = Fetch(connection.api, payload, frame, reusable, &connection.tls);
+  if (reusable && connection.api.connected()) {
+    connection.lastUsed = millis();
   } else {
-    secure.setTrustAnchors(&roots);
+    providerConnection.reset();
   }
-  return Fetch(secure, payload, frame, &secure);
+  return result;
 }
 
 void BeginTimeSync() {
@@ -251,7 +329,14 @@ bool IsConfigured() {
   return settings.port != 0;
 }
 
+void PollConnection() {
+  if (providerConnection && millis() - providerConnection->lastUsed >= TlsIdleLimitMs) {
+    providerConnection.reset();
+  }
+}
+
 Result Configure(const char* body, unsigned int length) {
+  providerConnection.reset();
   JsonDocument json;
   if (deserializeJson(json, body, length, DeserializationOption::NestingLimit(2)) ||
       !json.is<JsonObject>() || json.size() < 2 || json.size() > 5) {
@@ -300,12 +385,18 @@ Result Configure(const char* body, unsigned int length) {
   Settings next;
   if (!Append(next.host, url.host) || !Append(next.endpoint, url.path) ||
       !next.endpoint.concat(F("/chat/completions")) || !Append(next.model, model) ||
-      !Append(next.key, key) || !Append(next.ca, ca)) {
+      !Append(next.key, key)) {
     return {503, F("ESP не хватает памяти для настроек.")};
   }
-  if (next.ca.length()) {
-    BearSSL::X509List custom(next.ca.c_str());
-    if (custom.getCount() == 0) {
+  if (url.tls && !insecureTls) {
+    next.trust.reset(new (std::nothrow) ProviderTrust);
+    const auto loaded = next.trust
+        ? next.trust->Load(ca.empty() ? DefaultRoots : ca.data(), ca.empty() ? sizeof(DefaultRoots) - 1 : ca.size())
+        : ProviderTrust::Result::NoMemory;
+    if (loaded == ProviderTrust::Result::NoMemory) {
+      return {503, F("ESP не хватает памяти для сертификатов.")};
+    }
+    if (loaded != ProviderTrust::Result::Ready) {
       return {400, F("Не удалось прочитать сертификат CA в формате PEM.")};
     }
   }
